@@ -11,6 +11,7 @@ import base64
 import json
 import os
 import platform
+import socket
 import subprocess
 import sys
 import tarfile
@@ -230,7 +231,7 @@ def _parse_vmess_b64(link):
 
 def build_config(outbound):
     return {
-        "log": {"level": "warn"},
+        "log": {"level": "info"},
         "inbounds": [
             {"type": "socks", "tag": "socks-in", "listen": "127.0.0.1", "listen_port": 1080},
             {"type": "http", "tag": "http-in", "listen": "127.0.0.1", "listen_port": 1081},
@@ -307,6 +308,21 @@ def main():
 
     outbound = parse_node(node_link)
     print(f"[INFO] 协议: {outbound['type']}，服务器: {outbound['server']}:{outbound['server_port']}")
+
+    # GitHub Actions 标准 runner 没有 IPv6 出口，IPv6 节点在上面必然连不上
+    if ":" in outbound["server"]:
+        probe = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+        try:
+            probe.connect((outbound["server"], outbound["server_port"]))
+            print(f"[INFO] IPv6 路由可用，本机地址: {probe.getsockname()[0]}")
+        except OSError as error:
+            print(f"[ERROR] 本机没有到该 IPv6 服务器的路由: {error}")
+            print("[ERROR] GitHub Actions 标准 runner 不支持 IPv6 出口，"
+                  "请把 NODE_LINK 里的 [IPv6] 换成服务器的 IPv4 地址（sni 不变），"
+                  "或换一个 IPv4/域名节点")
+            return 1
+        finally:
+            probe.close()
     with open("sing-box-config.json", "w", encoding="utf-8") as config_file:
         json.dump(build_config(outbound), config_file, ensure_ascii=False, indent=2)
 
@@ -339,10 +355,17 @@ def main():
             print("[INFO] 代理连接成功")
             _write_github_env({"IS_PROXY": "true", "PROXY_SERVER": "socks5://127.0.0.1:1080"})
             return 0
-        print(f"[WARN] 代理测试 {attempt}/3 失败")
+        detail = (test.stderr or "").strip().splitlines()
+        print(f"[WARN] 代理测试 {attempt}/3 失败" + (f": {detail[-1]}" if detail else ""))
         time.sleep(3)
 
-    print("[ERROR] 代理连接失败")
+    print("[ERROR] 代理连接失败，sing-box 日志尾部:")
+    try:
+        with open("sing-box.log", encoding="utf-8", errors="replace") as log:
+            for line in log.read().splitlines()[-20:]:
+                print(f"   {line}")
+    except OSError:
+        pass
     return 1
 
 
