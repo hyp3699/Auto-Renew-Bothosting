@@ -300,32 +300,47 @@ def format_countdown(countdown_str: str) -> str:
     except:
         return countdown_str
 
-# 归一化日期为 YYYY/MM/DD
-def normalize_date(date_str: str) -> str:
-    parts = date_str.split('/')
-    if len(parts) == 3:
-        if len(parts[2]) == 4:   # MM/DD/YYYY
-            return f"{parts[2]}/{int(parts[0]):02d}/{int(parts[1]):02d}"
-        if len(parts[0]) == 4:   # YYYY/MM/DD
-            return f"{parts[0]}/{int(parts[1]):02d}/{int(parts[2]):02d}"
-    return date_str
+# 归一化日期为 YYYY/MM/DD，兼容中英文界面
+_MONTHS = {name: i + 1 for i, name in enumerate(
+    ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"])}
 
-DATE_RE = r"(\d{4}/\d{1,2}/\d{1,2}|\d{1,2}/\d{1,2}/\d{4})"
+def normalize_date(date_str: str) -> str:
+    s = date_str.strip()
+    m = re.fullmatch(r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日", s)
+    if m:
+        return f"{m.group(1)}/{int(m.group(2)):02d}/{int(m.group(3)):02d}"
+    m = re.fullmatch(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})", s)
+    if m:
+        return f"{m.group(1)}/{int(m.group(2)):02d}/{int(m.group(3)):02d}"
+    m = re.fullmatch(r"(\d{1,2})/(\d{1,2})/(\d{4})", s)
+    if m:   # MM/DD/YYYY
+        return f"{m.group(3)}/{int(m.group(1)):02d}/{int(m.group(2)):02d}"
+    m = re.fullmatch(r"(\d{1,2})\s+([A-Za-z]{3,9})\s+(\d{4})", s)
+    if m and m.group(2)[:3].lower() in _MONTHS:
+        return f"{m.group(3)}/{_MONTHS[m.group(2)[:3].lower()]:02d}/{int(m.group(1)):02d}"
+    m = re.fullmatch(r"([A-Za-z]{3,9})\s+(\d{1,2}),?\s+(\d{4})", s)
+    if m and m.group(1)[:3].lower() in _MONTHS:
+        return f"{m.group(3)}/{_MONTHS[m.group(1)[:3].lower()]:02d}/{int(m.group(2)):02d}"
+    return s
 
 # 获取过期日期
-DATE_RE = r"(\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}|\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d{2}-\d{2})"
+DATE_RE = (r"(\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日"
+           r"|\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}"
+           r"|[A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4}"
+           r"|\d{4}[-/]\d{1,2}[-/]\d{1,2}"
+           r"|\d{1,2}/\d{1,2}/\d{4})")
 def extract_expiry_date(page_source: str) -> str:
     patterns = [
-        r"[Ee]xpires\s*[:\-]?\s*" + DATE_RE,   # 优先匹配包含 "Expires" 的
+        # 优先匹配到期关键词附近的日期，中英文界面都认
+        r"(?:[Ee]xpires?|[Ee]xpiry|到期|过期|有效期至|续期日期)[^0-9A-Za-z]{0,30}?" + DATE_RE,
         DATE_RE,                                # 兜底匹配
     ]
-    
+
     for pattern in patterns:
         match = re.search(pattern, page_source)
         if match:
-            # match.group(1) 现在能准确拿到完整的日期字符串
             return normalize_date(match.group(1))
-            
+
     return None
 
 # 优先从 DOM 的 st-meta 元素提取到期日期 (不依赖页面语言)
@@ -339,6 +354,78 @@ def get_expiry_from_dom(sb) -> str:
         except Exception:
             pass
     return None
+
+# ---------- 续期按钮识别（中英文界面、新旧面板 class 都不依赖） ----------
+COUNTDOWN_RE = r"(\d{1,3}:\d{2}:\d{2})"
+RENEW_WORDS = ("renew", "续期", "续订", "续费")
+COOLDOWN_WORDS = ("cooldown", "冷却", "稍后再试", "还不能续", "尚未开放")
+NO_RENEWAL_WORDS = ("no renewal needed", "无需续期", "不需要续期", "没有机器人", "暂无部署", "没有部署")
+
+BUTTON_SCAN_JS = """
+var els = document.querySelectorAll('button, a, [role="button"]');
+var out = [];
+for (var i = 0; i < els.length; i++) {
+    var r = els[i].getBoundingClientRect();
+    var text = (els[i].innerText || els[i].textContent || '').replace(/\\s+/g, ' ').trim();
+    out.push({
+        index: i,
+        text: text.slice(0, 120),
+        visible: r.width > 0 && r.height > 0,
+        disabled: !!els[i].disabled || els[i].getAttribute('aria-disabled') === 'true'
+    });
+}
+return out;
+"""
+
+def scan_buttons(sb):
+    buttons = js(sb, BUTTON_SCAN_JS, [])
+    return buttons if isinstance(buttons, list) else []
+
+def _mark_button(sb, index):
+    js(sb, """
+        var els = document.querySelectorAll('button, a, [role="button"]');
+        for (var i = 0; i < els.length; i++) els[i].removeAttribute('data-auto-renew-target');
+        if (els[%d]) { els[%d].setAttribute('data-auto-renew-target', '1'); return true; }
+        return false;
+    """ % (index, index), False)
+    return '[data-auto-renew-target="1"]'
+
+def classify_renew_state(sb, prefer=()):
+    """返回 (状态, 按钮选择器或倒计时, 按钮原文)。状态: renew/cooldown/none"""
+    renew_candidates = []
+    cooldown_candidate = None
+    for btn in scan_buttons(sb):
+        if not isinstance(btn, dict) or not btn.get("visible"):
+            continue
+        text = str(btn.get("text") or "")
+        low = text.lower()
+        if not any(word in low for word in RENEW_WORDS) and not any(word in low for word in COOLDOWN_WORDS):
+            continue
+        countdown = re.search(COUNTDOWN_RE, text)
+        if countdown or any(word in low for word in COOLDOWN_WORDS):
+            if cooldown_candidate is None:
+                cooldown_candidate = (countdown.group(1) if countdown else None, text)
+        elif not btn.get("disabled"):
+            renew_candidates.append((btn.get("index"), text))
+    renew_candidate = None
+    for candidate in renew_candidates:
+        if any(word in candidate[1].lower() for word in prefer):
+            renew_candidate = candidate
+            break
+    if renew_candidate is None and renew_candidates:
+        renew_candidate = renew_candidates[0]
+    if renew_candidate is not None and isinstance(renew_candidate[0], int):
+        return "renew", _mark_button(sb, renew_candidate[0]), renew_candidate[1]
+    if cooldown_candidate is not None:
+        return "cooldown", cooldown_candidate[0], cooldown_candidate[1]
+    return "none", None, ""
+
+def dump_buttons(sb):
+    texts = [str(b.get("text") or "") for b in scan_buttons(sb)
+             if isinstance(b, dict) and b.get("visible") and b.get("text")]
+    print(f"🔍 页面可见按钮共 {len(texts)} 个:")
+    for text in texts[:40]:
+        print(f"   - {text[:80]}")
 
 # 主流程
 def main():
@@ -419,8 +506,34 @@ def main():
             send_telegram_message(format_notification("❌ 登录失败", error="Password 登录失败"))
             return
 
+        # 轮询等待账单页计划条加载并识别续期状态（中英文界面都认）
+        outer_renew_selector = None
+        countdown_text = None
+        no_renewal_needed = False
+        deadline = time.time() + 30
+        while True:
+            state, value, button_text = classify_renew_state(sb)
+            if state == "renew":
+                outer_renew_selector = value
+                print(f"✅ 续期按钮可用: '{button_text}'")
+                break
+            if state == "cooldown":
+                countdown_text = value
+                print(f"⏳ 续期冷却中, 未到续期时间: '{button_text}'")
+                break
+            try:
+                page_text_now = sb.get_page_text().lower()
+            except Exception:
+                page_text_now = ""
+            if any(word in page_text_now for word in NO_RENEWAL_WORDS):
+                no_renewal_needed = True
+                print("ℹ️ 页面显示无需续期（可能还没有部署）")
+                break
+            if time.time() >= deadline:
+                break
+            sb.sleep(2)
+
         # 提取当前到期日期
-        sb.sleep(3)
         try:
             page_source = sb.get_page_text() + "\n" + sb.get_page_source()
         except Exception:
@@ -431,31 +544,8 @@ def main():
         else:
             print("⚠️ 未能提取当前到期日期")
 
-        # 寻找外部续期按钮
-        outer_renew_selector = None
-        countdown_text = None
-        possible_selectors = [
-            'type:button("Renew free plan")',
-            'button:contains("Renew free plan")',
-            '[class*="btn btn-primary btn-sm"]',
-        ]
-
-        for selector in possible_selectors:
-            try:
-                if sb.is_element_visible(selector):
-                    button_text = sb.get_text(selector)
-                    # "Renew in HH:MM:SS" / "Renewal cooldown HH:MM:SS" 都表示冷却中, 时间为距可续期的剩余时长
-                    match = re.search(r"(?:Renew in|Renewal cooldown)\s+(\d{1,2}:\d{2}:\d{2})", button_text, re.I)
-                    if match:
-                        countdown_text = match.group(1)
-                        print(f"⏳ 续期冷却中, 未到续期时间: '{button_text}'")
-                        break
-                    elif "Renew" in button_text:
-                        outer_renew_selector = selector
-                        print(f"✅ 续期按钮可用: '{button_text}'")
-                        break
-            except Exception as e:
-                pass
+        if not outer_renew_selector and not countdown_text and not no_renewal_needed:
+            dump_buttons(sb)
 
         # 点击外部续期按钮等待弹窗
         if outer_renew_selector:
@@ -494,16 +584,42 @@ def main():
             print("⏳ 等待续期按钮可用并点击...")
             time.sleep(5) 
 
+            # 弹窗确认按钮按文字找（中英文都认），找不到再退回旧选择器
             modal_button_clicked = False
-            try:
-                selector = 'div[role="dialog"] button.btn-primary' 
-                sb.click(selector, timeout=8)
-                modal_button_clicked = True
-                print("✅ 已点击续期按钮")
-            except Exception as e:
-                print(f"续期按钮点击失败: {e}")
+            confirm_state, confirm_selector, confirm_text = classify_renew_state(
+                sb, prefer=("for 4 days", "4 天", "4天", "确认"))
+            candidates = []
+            if confirm_state == "renew":
+                candidates.append(confirm_selector)
+            candidates.append('div[role="dialog"] button.btn-primary')
+            for selector in candidates:
+                try:
+                    sb.click(selector, timeout=8)
+                    modal_button_clicked = True
+                    print(f"✅ 已点击续期按钮: '{confirm_text}'")
+                    break
+                except Exception as e:
+                    print(f"续期按钮点击失败: {e}")
+
+            if not modal_button_clicked:
+                dump_buttons(sb)
+                send_telegram_message(format_notification("❌ 续期失败", error="弹窗续期按钮点击失败"))
+                return
 
             sb.sleep(5)
+            # 刷新前先看结果提示，刷新后 toast 就没了
+            try:
+                result_text = sb.get_page_text()
+            except Exception:
+                result_text = ""
+            result_low = result_text.lower()
+            if "automatic renewals are not allowed" in result_low or "不允许自动续期" in result_text:
+                print("❌ 服务端拒绝自动续期，请手动在浏览器续期")
+                send_telegram_message(format_notification("❌ 续期被拒绝", error="服务端不允许自动续期，请手动续期"))
+                return
+            renewed_hint = any(word in result_low for word in
+                               ("renewed for", "plan rescued", "已续期", "续期成功", "已恢复并续期"))
+
             sb.refresh()
             print("⏳ 等待新的过期时间...")
             sb.wait_for_ready_state_complete()
@@ -515,7 +631,12 @@ def main():
             except Exception:
                 new_page_text = sb.get_page_source()
             new_expiry = get_expiry_from_dom(sb) or extract_expiry_date(new_page_text)
-            new_match = re.search(r"(?:Renewal cooldown|Renew in)\s+(\d{1,2}:\d{2}:\d{2})", new_page_text)
+            state_after, countdown_after, _ = classify_renew_state(sb)
+            new_match = None
+            if state_after == "cooldown" and countdown_after:
+                new_match = re.search(COUNTDOWN_RE, countdown_after)
+            elif renewed_hint:
+                new_match = re.search(COUNTDOWN_RE, new_page_text)
             if new_match:
                 new_countdown = new_match.group(1)
                 print(f"✅ 续期成功！新的倒计时: {new_countdown}")
@@ -559,12 +680,21 @@ def main():
                         expiry_date=current_expiry or "（未获取到）"
                     )
                 )
-            else:
-                print("ℹ️ 未找到续期按钮或倒计时，状态未知")
+            elif no_renewal_needed:
+                print("ℹ️ 无需续期（可能还没有部署）")
                 send_telegram_message(
                     format_notification(
                         "ℹ️ 无需续期",
-                        extra="当前状态未知，请手动检查",
+                        extra="页面显示无需续期，可能还没有部署",
+                        expiry_date=current_expiry or "（未获取到）"
+                    )
+                )
+            else:
+                print("ℹ️ 未找到续期按钮或倒计时，状态未知（按钮列表已打印到日志）")
+                send_telegram_message(
+                    format_notification(
+                        "⚠️ 状态未知",
+                        extra="未找到续期按钮，请看日志里的按钮列表",
                         expiry_date=current_expiry or "（未获取到）"
                     )
                 )
